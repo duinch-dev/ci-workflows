@@ -1,0 +1,194 @@
+name: Reusable PR Metadata
+
+on:
+  workflow_call:
+    inputs:
+      runs_on:
+        description: 'JSON array of runner labels, e.g. ["ubuntu-latest"] or ["self-hosted", "macOS", "sivvy-ci"]'
+        required: false
+        type: string
+        default: '["ubuntu-latest"]'
+      default_release:
+        description: 'Optional default release milestone/label when .agents/release-gate.json is absent (empty = type labels only)'
+        required: false
+        type: string
+        default: ''
+      next_release:
+        description: 'Optional milestone for out-of-scope features when release-gate is active (e.g. v1.1.0)'
+        required: false
+        type: string
+        default: ''
+      manage_scope_labels:
+        description: 'Sync release scope labels alongside milestone when release-gate or default_release is configured'
+        required: false
+        type: boolean
+        default: true
+      out_of_scope_label:
+        description: 'Scope label applied when target milestone differs from active release'
+        required: false
+        type: string
+        default: 'post-v1'
+      timeout_minutes:
+        description: 'Job timeout in minutes'
+        required: false
+        type: number
+        default: 5
+
+permissions:
+  contents: read
+  issues: write
+  pull-requests: write
+
+jobs:
+  auto-metadata:
+    name: Auto-label & milestone
+    if: github.event_name == 'pull_request'
+    runs-on: ${{ fromJSON(inputs.runs_on) }}
+    timeout-minutes: ${{ inputs.timeout_minutes }}
+    steps:
+      - name: Sync labels and milestone
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          PR_TITLE: ${{ github.event.pull_request.title }}
+          HEAD_REF: ${{ github.head_ref }}
+          BASE_REF: ${{ github.base_ref }}
+          CURRENT_LABELS: ${{ toJSON(github.event.pull_request.labels.*.name) }}
+          CURRENT_MILESTONE: ${{ github.event.pull_request.milestone.title }}
+          DEFAULT_RELEASE: ${{ inputs.default_release }}
+          NEXT_RELEASE: ${{ inputs.next_release }}
+          MANAGE_SCOPE_LABELS: ${{ inputs.manage_scope_labels }}
+          OUT_OF_SCOPE_LABEL: ${{ inputs.out_of_scope_label }}
+        run: |
+          python3 - <<'PY'
+          import base64
+          import json
+          import os
+          import re
+          import sys
+          import urllib.error
+          import urllib.request
+
+          token = os.environ["GH_TOKEN"]
+          repo = os.environ["REPO"]
+          pr_num = os.environ["PR_NUMBER"]
+          title = (os.environ.get("PR_TITLE") or "").strip()
+          head_ref = (os.environ.get("HEAD_REF") or "").strip()
+          base_ref = (os.environ.get("BASE_REF") or "main").strip()
+          current_labels = set(json.loads(os.environ.get("CURRENT_LABELS") or "[]"))
+          current_ms = (os.environ.get("CURRENT_MILESTONE") or "").strip()
+          default_release = (os.environ.get("DEFAULT_RELEASE") or "").strip()
+          next_release = (os.environ.get("NEXT_RELEASE") or "").strip()
+          manage_scope_labels = (os.environ.get("MANAGE_SCOPE_LABELS") or "true").lower() == "true"
+          out_of_scope_label = (os.environ.get("OUT_OF_SCOPE_LABEL") or "post-v1").strip()
+          api_base = (os.environ.get("GITHUB_API_URL") or "https://api.github.com").rstrip("/")
+
+          def api(method, path, payload=None):
+              url = f"{api_base}{path}"
+              data = json.dumps(payload).encode() if payload is not None else None
+              req = urllib.request.Request(
+                  url,
+                  data=data,
+                  method=method,
+                  headers={
+                      "Authorization": f"Bearer {token}",
+                      "Accept": "application/vnd.github+json",
+                      "X-GitHub-Api-Version": "2022-11-28",
+                      "Content-Type": "application/json",
+                  },
+              )
+              with urllib.request.urlopen(req, timeout=20) as resp:
+                  raw = resp.read().decode()
+                  return json.loads(raw) if raw else None
+
+          # 1. Determine type label from Conventional Commit PR title.
+          type_map = {
+              "feat": "feat",
+              "fix": "fix",
+              "docs": "docs",
+              "ci": "ci",
+              "build": "ci",
+              "refactor": "chore",
+              "perf": "chore",
+              "style": "chore",
+              "test": "chore",
+              "chore": "chore",
+          }
+          managed_types = {"feat", "fix", "docs", "ci", "chore"}
+
+          m = re.match(r"^([a-z]+)(?:\([^)]*\))?!?:", title, re.IGNORECASE)
+          target_type = type_map.get(m.group(1).lower()) if m else None
+
+          # 2. Load optional .agents/release-gate.json on base_ref.
+          gate = None
+          try:
+              gate_resp = api("GET", f"/repos/{repo}/contents/.agents/release-gate.json?ref={base_ref}")
+              if gate_resp and gate_resp.get("content"):
+                  gate = json.loads(base64.b64decode(gate_resp["content"]).decode())
+          except urllib.error.HTTPError as e:
+              if e.code != 404:
+                  raise
+
+          active_release = ""
+          if gate is not None:
+              active_release = (gate.get("release") or default_release).strip()
+              if not next_release:
+                  next_release = (gate.get("nextRelease") or "").strip()
+          elif default_release:
+              active_release = default_release
+
+          target_ms = current_ms
+          if not target_ms and active_release:
+              lower_head = head_ref.lower()
+              if gate is not None:
+                  allowed_feats = {str(f).strip().lower() for f in (gate.get("allowedFeatures") or [])}
+                  feat_prefixes = tuple(
+                      p.lower() for p in (gate.get("requireFeatureBranchPrefix") or ["feat/", "feature/"])
+                  )
+                  feat_id = None
+                  for p in feat_prefixes:
+                      if lower_head.startswith(p):
+                          feat_id = head_ref[len(p):].strip("/").split("/", 1)[0].strip().lower()
+                          break
+                  if feat_id and feat_id not in allowed_feats and next_release:
+                      target_ms = next_release
+                  else:
+                      target_ms = active_release
+              else:
+                  target_ms = active_release
+
+          managed_scopes = set()
+          target_scope = None
+          if manage_scope_labels and active_release:
+              managed_scopes = {active_release, out_of_scope_label}
+              if target_ms:
+                  target_scope = active_release if target_ms == active_release else out_of_scope_label
+
+          # 3. Compute desired labels while keeping unmanaged labels (e.g. e2e, no-spec).
+          desired_labels = current_labels - managed_types - managed_scopes
+          if target_type:
+              desired_labels.add(target_type)
+          if target_scope:
+              desired_labels.add(target_scope)
+
+          patch = {}
+          if desired_labels != current_labels:
+              patch["labels"] = sorted(desired_labels)
+
+          if target_ms and target_ms != current_ms:
+              milestones = api("GET", f"/repos/{repo}/milestones?state=open&per_page=100") or []
+              ms_num = next((ms["number"] for ms in milestones if ms["title"] == target_ms), None)
+              if ms_num is not None:
+                  patch["milestone"] = ms_num
+
+          if not patch:
+              print(
+                  f"PR #{pr_num}: metadata already up to date "
+                  f"(labels={sorted(current_labels)}, milestone={current_ms})."
+              )
+              sys.exit(0)
+
+          api("PATCH", f"/repos/{repo}/issues/{pr_num}", patch)
+          print(f"PR #{pr_num}: updated metadata -> {patch}")
+          PY

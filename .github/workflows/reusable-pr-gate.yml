@@ -1,0 +1,230 @@
+name: Reusable PR Gate
+
+on:
+  workflow_call:
+    inputs:
+      runs_on:
+        description: 'JSON array of runner labels, e.g. ["ubuntu-latest"] or ["self-hosted", "macOS", "sivvy-ci"]'
+        required: false
+        type: string
+        default: '["ubuntu-latest"]'
+      require_rebase:
+        description: 'Fail if PR branch is behind base branch or contains merge commits'
+        required: false
+        type: boolean
+        default: true
+      require_spec:
+        description: 'Require a Spec: line in PR body for feat: PRs (unless no-spec label is present)'
+        required: false
+        type: boolean
+        default: true
+      check_release_gate:
+        description: 'Enforce .agents/release-gate.json if present on the base branch'
+        required: false
+        type: boolean
+        default: true
+      checkout_clean:
+        description: 'Pass clean=false on self-hosted runners that preserve local build caches'
+        required: false
+        type: boolean
+        default: true
+      timeout_minutes:
+        description: 'Job timeout in minutes'
+        required: false
+        type: number
+        default: 5
+
+permissions:
+  contents: read
+  pull-requests: read
+
+jobs:
+  pr-gate:
+    name: Enforce PR Hygiene & Release Gate
+    if: github.event_name == 'pull_request' && !github.event.pull_request.draft
+    runs-on: ${{ fromJSON(inputs.runs_on) }}
+    timeout-minutes: ${{ inputs.timeout_minutes }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          clean: ${{ inputs.checkout_clean }}
+
+      - name: Require rebase onto base branch
+        if: ${{ inputs.require_rebase }}
+        env:
+          BASE_REF: ${{ github.base_ref }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          git fetch origin "$BASE_REF" --quiet
+          if ! git merge-base --is-ancestor "origin/$BASE_REF" "$HEAD_SHA"; then
+            echo "FAIL: PR branch is behind origin/$BASE_REF. Rebase onto origin/$BASE_REF before merging." >&2
+            exit 1
+          fi
+          MERGES=$(git rev-list --merges "origin/$BASE_REF..$HEAD_SHA")
+          if [ -n "$MERGES" ]; then
+            echo "FAIL: PR branch contains merge commits ($MERGES). Rebase onto origin/$BASE_REF instead of merging." >&2
+            exit 1
+          fi
+
+      - name: Require spec for feature PRs
+        if: ${{ inputs.require_spec }}
+        env:
+          PR_TITLE: ${{ github.event.pull_request.title }}
+          PR_BODY: ${{ github.event.pull_request.body }}
+          PR_LABELS: ${{ toJSON(github.event.pull_request.labels.*.name) }}
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          import re
+          import sys
+
+          title = (os.environ.get("PR_TITLE") or "").strip()
+          body = os.environ.get("PR_BODY") or ""
+          labels = set(json.loads(os.environ.get("PR_LABELS") or "[]"))
+
+          if not re.match(r"^feat(\([^)]*\))?!?:", title, re.IGNORECASE):
+              print("Not a feat PR; spec link is optional.")
+              sys.exit(0)
+
+          if "no-spec" in labels:
+              print("Label 'no-spec' present; skipping spec check.")
+              sys.exit(0)
+
+          m = re.search(r"(?im)^\s*(?:[-*]\s*)?(?:\*\*)?spec(?:\*\*)?\s*:(?:\*\*)?\s*(\S+)", body)
+          placeholders = {"tbd", "todo", "none", "n/a", "-", "...", "<path", "<url"}
+          val = m.group(1).strip().lower() if m else ""
+          if not m or val in placeholders or val.startswith("<"):
+              print(
+                  "FAIL: Feature PRs must reference a spec in the PR description.\n"
+                  "Add a line such as:\n"
+                  "  Spec: docs/specs/<slug>.md\n"
+                  "  Spec: docs/tasks/TASK-XX.md\n"
+                  "  Spec: https://github.com/<owner>/<repo>/blob/main/docs/specs/<slug>.md\n"
+                  "(Or ask the owner to add the 'no-spec' label for an exception.)",
+                  file=sys.stderr,
+              )
+              sys.exit(1)
+
+          print(f"Spec link verified: {m.group(1)}")
+          PY
+
+      - name: Check release-gate policy
+        if: ${{ inputs.check_release_gate }}
+        env:
+          HEAD_REF: ${{ github.head_ref }}
+          BASE_REF: ${{ github.base_ref }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          python3 - <<'PY'
+          import datetime as dt
+          import fnmatch
+          import json
+          import os
+          import re
+          import subprocess
+          import sys
+
+          base = os.environ["BASE_REF"]
+          head = os.environ["HEAD_REF"]
+          head_sha = os.environ.get("HEAD_SHA") or "HEAD"
+
+          def git(*args):
+              p = subprocess.run(["git", *args], capture_output=True, text=True)
+              return p.returncode, (p.stdout or "").strip()
+
+          rc, raw_gate = git("show", f"origin/{base}:.agents/release-gate.json")
+          if rc != 0 or not raw_gate:
+              print("No .agents/release-gate.json on base branch; skipping.")
+              sys.exit(0)
+          gate = json.loads(raw_gate)
+
+          rc_diff, changed_raw = git("diff", "--name-only", f"origin/{base}...{head_sha}")
+          changed = [ln.strip() for ln in changed_raw.splitlines() if ln.strip()] if rc_diff == 0 else []
+          if ".agents/release-gate.json" in changed:
+              print("FAIL: Pull requests cannot modify .agents/release-gate.json (anti-tamper).", file=sys.stderr)
+              sys.exit(1)
+
+          protected = gate.get("protectedBranches") or ["main"]
+          if not any(base == pat or fnmatch.fnmatch(base, pat) for pat in protected):
+              print(f"Base `{base}` is not protected; allowing.")
+              sys.exit(0)
+
+          state = str(gate.get("state") or "NO_ACTIVE_RELEASE").upper()
+          if state == "OPEN":
+              print("Release gate is OPEN.")
+              sys.exit(0)
+
+          today = dt.date.today()
+          freeze_raw = gate.get("codeFreeze")
+          if state == "ACTIVE" and isinstance(freeze_raw, str) and freeze_raw.strip():
+              try:
+                  if today > dt.date.fromisoformat(freeze_raw.strip()[:10]):
+                      state = "CODE_FREEZE"
+              except ValueError:
+                  pass
+
+          allowed_prefixes = tuple(
+              p.lower() for p in (gate.get("allowedPrefixes") or ["fix/", "bugfix/", "hotfix/", "uat/"])
+          )
+          lower_head = head.lower()
+          if any(lower_head.startswith(p) and len(lower_head) > len(p) for p in allowed_prefixes):
+              allowed_feats = {str(f).strip().lower() for f in (gate.get("allowedFeatures") or [])} if state == "ACTIVE" else set()
+              rc_log, merges = git("log", "--merges", "--format=%s", f"origin/{base}..{head_sha}")
+              merge_re = re.compile(
+                  r"Merge (?:branch|pull request #\d+ from \S+/)\s*['\"]?((?:feat|feature)/[^\s'\"]+)",
+                  re.I,
+              )
+              for ln in merges.splitlines():
+                  m = merge_re.search(ln)
+                  if m:
+                      rest = re.sub(r"^(?:feat|feature)/", "", m.group(1), flags=re.I).split("/", 1)[0].lower()
+                      if rest and rest not in allowed_feats:
+                          print(
+                              f"FAIL: Exception branch `{head}` merged out-of-scope feature `{rest}`.",
+                              file=sys.stderr,
+                          )
+                          sys.exit(1)
+              print(f"PASS: Exception branch `{head}` allowed into `{base}`.")
+              sys.exit(0)
+
+          feat_prefixes = tuple(
+              p.lower() for p in (gate.get("requireFeatureBranchPrefix") or ["feat/", "feature/"])
+          )
+          feature_id = None
+          for p in feat_prefixes:
+              if lower_head.startswith(p):
+                  seg = head[len(p):].strip("/").split("/", 1)[0].strip().lower()
+                  if re.match(r"^[a-z0-9][a-z0-9._-]*$", seg):
+                      feature_id = seg
+                  break
+
+          if not feature_id:
+              print(
+                  f"FAIL: Branch `{head}` must follow `feat/<feature-id>` or `feat/<feature-id>/<task>`.",
+                  file=sys.stderr,
+              )
+              sys.exit(1)
+          if state == "NO_ACTIVE_RELEASE":
+              print(
+                  f"FAIL: No active release plan is open (strict mode). Feature `{feature_id}` is on HOLD.",
+                  file=sys.stderr,
+              )
+              sys.exit(1)
+          if state == "CODE_FREEZE":
+              print(
+                  f"FAIL: Release `{gate.get('release')}` is in CODE_FREEZE. Only fix/UAT branches may merge.",
+                  file=sys.stderr,
+              )
+              sys.exit(1)
+          allowed_feats = {str(f).strip().lower() for f in (gate.get("allowedFeatures") or [])}
+          if feature_id not in allowed_feats:
+              print(
+                  f"FAIL: Feature `{feature_id}` is outside active release `{gate.get('release')}` "
+                  f"(allowed: {sorted(allowed_feats)}).",
+                  file=sys.stderr,
+              )
+              sys.exit(1)
+          print(f"PASS: Feature `{feature_id}` is allowed in active release `{gate.get('release')}`.")
+          PY
