@@ -49,6 +49,16 @@ jobs:
         with:
           fetch-depth: 0
           clean: ${{ inputs.checkout_clean }}
+          persist-credentials: false
+
+      - name: Fetch base branch
+        if: ${{ inputs.require_rebase || inputs.check_release_gate }}
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          BASE_REF: ${{ github.base_ref }}
+        run: |
+          AUTH_HEADER="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$GH_TOKEN" | base64 | tr -d '\n')"
+          git -c "http.https://github.com/.extraheader=${AUTH_HEADER}" fetch origin "$BASE_REF" --quiet
 
       - name: Require rebase onto base branch
         if: ${{ inputs.require_rebase }}
@@ -56,7 +66,6 @@ jobs:
           BASE_REF: ${{ github.base_ref }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         run: |
-          git fetch origin "$BASE_REF" --quiet
           if ! git merge-base --is-ancestor "origin/$BASE_REF" "$HEAD_SHA"; then
             echo "FAIL: PR branch is behind origin/$BASE_REF. Rebase onto origin/$BASE_REF before merging." >&2
             exit 1
