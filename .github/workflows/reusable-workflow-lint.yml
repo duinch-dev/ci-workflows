@@ -1,0 +1,49 @@
+name: Reusable Workflow Lint & Security Audit
+
+on:
+  workflow_call:
+    inputs:
+      runs_on:
+        description: 'JSON array of runner labels, e.g. ["ubuntu-latest"] or ["self-hosted", "macOS", "sivvy-ci"]'
+        required: false
+        type: string
+        default: '["ubuntu-latest"]'
+      zizmor_min_severity:
+        description: 'Minimum zizmor severity to fail on (informational, low, medium, high)'
+        required: false
+        type: string
+        default: 'medium'
+      zizmor_online_audits:
+        description: 'Enable zizmor online GitHub API audits'
+        required: false
+        type: boolean
+        default: false
+      timeout_minutes:
+        description: 'Job timeout in minutes'
+        required: false
+        type: number
+        default: 10
+
+permissions:
+  contents: read
+
+jobs:
+  workflow-lint:
+    name: Lint & Audit Workflows (actionlint + zizmor)
+    runs-on: ${{ fromJSON(inputs.runs_on) }}
+    timeout-minutes: ${{ inputs.timeout_minutes }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Lint workflows with actionlint
+        uses: raven-actions/actionlint@b2c081142d48083ced1b35912160cab58b91b816 # v2.3.0
+
+      - name: Security audit workflows with zizmor
+        uses: zizmorcore/zizmor-action@1e39f8d373aa54ec2f761ee0c382a90848d21b38 # v0.10.0
+        with:
+          collect: workflows
+          advanced-security: false
+          annotations: true
+          online-audits: ${{ inputs.zizmor_online_audits }}
+          min-severity: ${{ inputs.zizmor_min_severity }}
+          fail-on-no-inputs: false

@@ -15,7 +15,7 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  validate:
+  unit-tests:
     name: Validate Workflows & Unit Tests
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -24,3 +24,8 @@ jobs:
 
       - name: Run unit tests
         run: python3 -m unittest discover -s tests -v
+
+  workflow-lint:
+    uses: ./.github/workflows/reusable-workflow-lint.yml
+    with:
+      zizmor_min_severity: low

@@ -2,9 +2,12 @@
 
 Shared, parameterized GitHub Actions reusable workflows for `nchungdev` and `duinch-*` repositories.
 
-- **Zero hardcoded runner assumptions:** Every reusable workflow accepts `runs_on` (JSON array, default `'["ubuntu-latest"]'`) so the exact same workflow runs on GitHub-hosted cloud runners or Mac Mini self-hosted runners.
+- **Runner-agnostic:** Every reusable workflow accepts `runs_on` (JSON array, default `'["ubuntu-latest"]'`) so the exact same workflow runs on GitHub-hosted cloud runners or Mac Mini self-hosted runners.
 - **Opt-in release gate:** `.agents/release-gate.json` enforcement and release milestone/scope labeling only activate when a repo defines `.agents/release-gate.json` (or explicitly sets `default_release`).
-- **Pinned third-party actions:** `actions/checkout` pinned by full commit SHA (`v7.0.1`, native Node 24).
+- **Modular by design:** Language-specific build steps stay in each repository (referencing `actions/starter-workflows` as needed) while shared governance, linting, and security auditing live here.
+- **Pinned actions:** All third-party actions are pinned by full 40-character commit SHA.
+
+See [templates/WORKFLOW_CONTRACT.md](templates/WORKFLOW_CONTRACT.md) for the uniform workflow naming & trigger contract across projects.
 
 ---
 
@@ -12,28 +15,13 @@ Shared, parameterized GitHub Actions reusable workflows for `nchungdev` and `dui
 
 Auto-assigns Conventional Commit type labels (`feat`, `fix`, `docs`, `ci`, `chore`) while preserving unmanaged labels (`e2e`, `no-spec`, etc.), and optionally syncs milestone + release scope labels when `.agents/release-gate.json` exists.
 
-### Caller example (`.github/workflows/pr-metadata.yml`)
+Copy-paste starter: [templates/common/pr-metadata.yml](templates/common/pr-metadata.yml).
 
 ```yaml
-name: PR Metadata
-
-on:
-  pull_request:
-    types: [ opened, edited, reopened, ready_for_review, converted_to_draft ]
-
-permissions:
-  contents: read
-  issues: write
-  pull-requests: write
-
-concurrency:
-  group: ${{ github.workflow }}-${{ github.event.pull_request.number }}
-  cancel-in-progress: true
-
 jobs:
   metadata:
     uses: duinch-dev/ci-workflows/.github/workflows/reusable-pr-metadata.yml@v1
-    # Optional: override runner for self-hosted repos (defaults to ["ubuntu-latest"])
+    # Optional override for self-hosted repos:
     # with:
     #   runs_on: '["self-hosted", "macOS", "sivvy-ci"]'
 ```
@@ -47,26 +35,7 @@ Fail-fast PR gate run before build/test jobs:
 2. **Feature spec check (`require_spec: true`):** requires a `Spec:` line in PR body for `feat:` PRs unless `no-spec` label is present.
 3. **Release gate (`check_release_gate: true`):** enforces `.agents/release-gate.json` (anti-tamper, scope, `CODE_FREEZE`) if the file exists on `base_ref`; skips cleanly otherwise.
 
-### Caller example inside `.github/workflows/ci.yml`
-
 ```yaml
-name: CI
-
-on:
-  pull_request:
-    branches: [ main ]
-    types: [ opened, synchronize, reopened, ready_for_review, edited, labeled, unlabeled ]
-    paths-ignore: [ '**/*.md', 'docs/**' ]
-  workflow_dispatch:
-
-permissions:
-  contents: read
-  pull-requests: read
-
-concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
-
 jobs:
   pr-gate:
     if: github.event_name == 'pull_request' && !github.event.pull_request.draft
@@ -83,12 +52,27 @@ jobs:
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      # ... project-specific lint / test / build steps ...
 ```
 
 ---
 
-## Versioning
+## 3. `reusable-workflow-lint.yml`
 
-- Tag immutable releases (`v1.0.0`, `v1.1.0`) and move the major tag `v1` on backwards-compatible updates.
-- Always run `python3 -m unittest discover -s tests -v` before pushing.
+Runs [`actionlint`](https://github.com/rhysd/actionlint) (syntax + expression + shellcheck) and [`zizmor`](https://github.com/zizmorcore/zizmor) (security static analysis, works on private Free repos without GitHub Advanced Security).
+
+```yaml
+jobs:
+  workflow-lint:
+    uses: duinch-dev/ci-workflows/.github/workflows/reusable-workflow-lint.yml@v1
+    # Optional overrides:
+    # with:
+    #   runs_on: '["self-hosted", "macOS", "sivvy-ci"]'
+    #   zizmor_min_severity: medium
+```
+
+---
+
+## Versioning & Verification
+
+- Tag immutable releases (`v1.0.0`, `v1.1.0`) and move the floating major tag `v1` on backwards-compatible updates.
+- Verify locally before pushing: `python3 -m unittest discover -s tests -v`.

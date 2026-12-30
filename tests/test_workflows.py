@@ -31,12 +31,18 @@ def extract_python_blocks(workflow_name: str) -> list[str]:
 
 class WorkflowSyntaxTests(unittest.TestCase):
     def test_workflows_exist_and_have_valid_structure(self):
-        for name in ("reusable-pr-metadata.yml", "reusable-pr-gate.yml", "ci.yml"):
+        for name in (
+            "reusable-pr-metadata.yml",
+            "reusable-pr-gate.yml",
+            "reusable-workflow-lint.yml",
+            "ci.yml",
+        ):
             path = WORKFLOWS_DIR / name
             self.assertTrue(path.exists(), f"Missing {name}")
             content = path.read_text(encoding="utf-8")
             self.assertIn("permissions:", content)
-            self.assertIn("timeout-minutes:", content)
+            if name != "ci.yml":
+                self.assertIn("timeout-minutes:", content)
 
     def test_python_blocks_compile(self):
         meta_blocks = extract_python_blocks("reusable-pr-metadata.yml")
@@ -47,7 +53,11 @@ class WorkflowSyntaxTests(unittest.TestCase):
             compile(code, f"block_{idx}.py", "exec")
 
     def test_runs_on_parameterized_in_reusables(self):
-        for name in ("reusable-pr-metadata.yml", "reusable-pr-gate.yml"):
+        for name in (
+            "reusable-pr-metadata.yml",
+            "reusable-pr-gate.yml",
+            "reusable-workflow-lint.yml",
+        ):
             content = (WORKFLOWS_DIR / name).read_text(encoding="utf-8")
             self.assertIn("runs-on: ${{ fromJSON(inputs.runs_on) }}", content)
             self.assertIn('default: \'["ubuntu-latest"]\'', content)

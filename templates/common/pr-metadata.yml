@@ -1,0 +1,23 @@
+name: PR Metadata
+
+on:
+  pull_request:
+    types: [ opened, edited, reopened, ready_for_review, converted_to_draft ]
+
+permissions:
+  contents: read
+  issues: write
+  pull-requests: write
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  metadata:
+    uses: duinch-dev/ci-workflows/.github/workflows/reusable-pr-metadata.yml@v1
+    # Optional overrides:
+    # with:
+    #   runs_on: '["self-hosted", "macOS", "sivvy-ci"]'
+    #   default_release: 'v1.0.0'
+    #   next_release: 'v1.1.0'
